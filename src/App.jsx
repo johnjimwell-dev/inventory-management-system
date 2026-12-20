@@ -1,27 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import './App.css'
 
-// Sample clothing variants for the first dashboard view
-const initialVariants = [
-  {
-    id: 1,
-    product: 'Classic Tee',
-    sku: 'TEE-BLK-M',
-    color: 'Black',
-    size: 'M',
-    stock: 12,
-    reorderAt: 5,
-  },
-  {
-    id: 2,
-    product: 'Classic Tee',
-    sku: 'TEE-BLK-L',
-    color: 'Black',
-    size: 'L',
-    stock: 3,
-    reorderAt: 5,
-  },
-]
+
 
 // Starting values for a new clothing variant
 const blankVariant = {
@@ -42,8 +22,12 @@ const blankAdjustment = {
 
 function App() {
 
-  // Keep the current inventory in React state
-  const [variants, setVariants] = useState(initialVariants)
+  // Inventory will be loaded from the API
+  const [variants, setVariants] = useState([])
+
+  // Track the initial API request
+  const [isLoading, setIsLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
 
   // Track whether the add-variant form is visible
   const [isFormOpen, setIsFormOpen] = useState(false)
@@ -59,7 +43,7 @@ function App() {
   // Store the adjustment form values
   const [adjustment, setAdjustment] = useState(blankAdjustment)
 
-  // Keep a temporary record of stock changes
+  // Store saved stock activity from the API
   const [movements, setMovements] = useState([])
 
   // Show an error if a stock-out amount is too large
@@ -68,6 +52,57 @@ function App() {
   // Store the search text and stock filter selection
   const [searchTerm, setSearchTerm] = useState('')
   const [stockFilter, setStockFilter] = useState('all')
+
+  // Load saved variants from the API when the dashboard opens
+  // Load inventory and saved stock activity when the dashboard opens
+  useEffect(() => {
+    async function loadDashboardData() {
+      try {
+        const [variantsResponse, movementsResponse] = await Promise.all([
+          fetch('/api/variants'),
+          fetch('/api/stock-movements'),
+        ])
+
+        if (!variantsResponse.ok) {
+          throw new Error('Could not load inventory.')
+        }
+
+        if (!movementsResponse.ok) {
+          throw new Error('Could not load stock activity.')
+        }
+
+        const variantsData = await variantsResponse.json()
+        const movementsData = await movementsResponse.json()
+
+        setVariants(variantsData)
+
+        // Convert the database timestamp into a readable local date and time
+        setMovements(
+          movementsData.map((movement) => ({
+            ...movement,
+            date: new Date(
+              `${movement.date.replace(' ', 'T')}Z`
+            ).toLocaleString(),
+          }))
+        )
+      } catch (error) {
+        setLoadError(error.message)
+      } finally {
+        setIsLoading(false)
+      }
+    }
+
+    loadDashboardData()
+  }, [])
+
+  // Scroll to the adjustment form after it appears
+useEffect(() => {
+  if (!adjustingVariant) return
+
+  document
+    .getElementById('adjust-stock-section')
+    ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}, [adjustingVariant])
 
   // Open the add-variant form with clean values
   function openVariantForm() {
@@ -109,49 +144,75 @@ function App() {
   }
 
   // Apply a stock-in or stock-out adjustment
-  function handleStockAdjustment(event) {
+  // Save a stock-in or stock-out adjustment through the API
+  async function handleStockAdjustment(event) {
     event.preventDefault()
 
     if (!adjustingVariant) return
 
+    setAdjustmentError('')
+
     const quantity = Number(adjustment.quantity)
-    if (!Number.isInteger(quantity) || quantity < 1 || !adjustment.reason.trim()) {
+    const reason = adjustment.reason.trim()
+
+    // Validate the quantity and reason before sending the request
+    if (!Number.isInteger(quantity) || quantity < 1 || !reason) {
       setAdjustmentError('Enter a whole-number quantity and a reason.')
       return
     }
 
-    const change = adjustment.direction === 'in' ? quantity : -quantity
-    const updatedStock = adjustingVariant.stock + change
-
-    if (updatedStock < 0) {
-      setAdjustmentError('Stock out cannot be greater than the current stock.')
-      return
-    }
-
-    setVariants((current) =>
-      current.map((variant) =>
-        variant.id === adjustingVariant.id
-          ? { ...variant, stock: updatedStock }
-          : variant
+    try {
+      const response = await fetch(
+        `/api/variants/${adjustingVariant.id}/adjust-stock`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            direction: adjustment.direction,
+            quantity,
+            reason,
+          }),
+        }
       )
-    )
 
-    // Keep a temporary record of why the stock changed
-    setMovements((current) => [
-      {
-        id: Date.now(),
-        variantId: adjustingVariant.id,
-        product: adjustingVariant.product,
-        sku: adjustingVariant.sku,
-        direction: adjustment.direction,
-        quantity,
-        reason: adjustment.reason.trim(),
-        date: new Date().toLocaleString(),
-      },
-      ...current,
-    ])
+      const result = await response.json()
 
-    closeAdjustmentForm()
+      // Show the API's validation message, such as when stock-out is too large
+      if (!response.ok) {
+        setAdjustmentError(result.error || 'Could not save the stock adjustment.')
+        return
+      }
+
+      // Update the displayed stock with the value saved by the API
+      setVariants((current) =>
+        current.map((variant) =>
+          variant.id === result.variant.id ? result.variant : variant
+        )
+      )
+
+      // Add the saved movement to the recent activity list
+      setMovements((current) => [
+        {
+          id: result.movement.id,
+          variantId: result.movement.variantId,
+          product: adjustingVariant.product,
+          sku: adjustingVariant.sku,
+          direction: result.movement.direction,
+          quantity: result.movement.quantity,
+          reason: result.movement.reason,
+          date: new Date(
+            `${result.movement.date.replace(' ', 'T')}Z`
+          ).toLocaleString(),
+        },
+        ...current,
+      ])
+
+      closeAdjustmentForm()
+    } catch (error) {
+      setAdjustmentError(
+        'Could not reach the API. Check that the server is running.'
+      )
+    }
   }
   // Update the matching form field as the user types
   function handleFormChange(event) {
@@ -164,40 +225,42 @@ function App() {
   }
 
   // Add a new clothing variant after validating its SKU and quantities
-  function handleAddVariant(event) {
+  // Save a new variant through the API
+  async function handleAddVariant(event) {
     event.preventDefault()
-
-    const sku = formData.sku.trim().toUpperCase()
-    const stock = Number(formData.stock)
-    const reorderAt = Number(formData.reorderAt)
-
-    if (variants.some((variant) => variant.sku.toUpperCase() === sku)) {
-      setFormError('That SKU already exists. Enter a unique SKU.')
-      return
-    }
-
-    if (
-      !Number.isInteger(stock) ||
-      stock < 0 ||
-      !Number.isInteger(reorderAt) ||
-      reorderAt < 0
-    ) {
-      setFormError('Stock and reorder levels must be whole numbers of zero or more.')
-      return
-    }
+    setFormError('')
 
     const newVariant = {
-      id: Date.now(),
       product: formData.product.trim(),
-      sku,
+      sku: formData.sku.trim().toUpperCase(),
       color: formData.color.trim(),
       size: formData.size.trim(),
-      stock,
-      reorderAt,
+      stock: Number(formData.stock),
+      reorderAt: Number(formData.reorderAt),
     }
 
-    setVariants((current) => [...current, newVariant])
-    closeVariantForm()
+    try {
+      const response = await fetch('/api/variants', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(newVariant),
+      })
+
+      const result = await response.json()
+
+      if (!response.ok) {
+        setFormError(result.error || 'Could not save the variant.')
+        return
+      }
+
+      // Add the database response to the visible inventory
+      setVariants((current) => [...current, result])
+      closeVariantForm()
+    } catch (error) {
+      setFormError('Could not reach the API. Check that the server is running.')
+    }
   }
   // Filter table rows by product details and stock level
   const filteredVariants = variants.filter((variant) => {
@@ -346,6 +409,9 @@ function App() {
       {/* Product and variant stock table */}
       <section aria-labelledby="products-title">
         <h2 id="products-title">Products and variants</h2>
+        {/* Show the status of the initial inventory request */}
+        {isLoading && <p>Loading inventory…</p>}
+        {loadError && <p role="alert">{loadError}</p>}
         {/* Search and filter the displayed variants */}
         <div className="inventory-controls">
           <label>
@@ -410,7 +476,7 @@ function App() {
 
       {/* Form for recording a stock change */}
       {adjustingVariant && (
-        <section aria-labelledby="adjust-stock-title">
+        <section id="adjust-stock-section" aria-labelledby="adjust-stock-title">
           <h3 id="adjust-stock-title">
             Adjust {adjustingVariant.product} — {adjustingVariant.color}, size{' '}
             {adjustingVariant.size}
